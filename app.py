@@ -3,6 +3,7 @@ from datetime import date, time
 import streamlit as st
 
 from pawpal_system import CareTask, Owner, Pet, Priority, Recurrence, Scheduler
+from nlp_intake import parse_tasks, to_care_tasks
 
 st.set_page_config(page_title="PawPal+", page_icon="🐾", layout="centered")
 
@@ -148,6 +149,39 @@ if st.button("Add task", disabled=not owner.pets):
     )
     owner.add_task(task, pet=pet_choice)
     st.success(f"Added “{task_title}” for {pet_choice.name}.")
+
+# --- Natural-language intake ---------------------------------------------
+# Instead of the form above, describe the day's care in plain English and let
+# Claude extract the tasks (nlp_intake.parse_tasks). to_care_tasks then maps the
+# raw dicts to CareTask objects, resolves each pet by name, and reports anything
+# it couldn't handle so one bad field never crashes the intake.
+st.subheader("…or describe it in plain English")
+
+free_text = st.text_area(
+    "Describe the care tasks",
+    placeholder="e.g. Walk Rex tomorrow morning and brush his coat, it's a bit matted.",
+    disabled=not owner.pets,
+)
+
+if st.button("Extract tasks", disabled=not owner.pets):
+    if not free_text.strip():
+        st.warning("Type a description first.")
+    else:
+        with st.spinner("Reading your request…"):
+            raw = parse_tasks(free_text, [p.name for p in owner.pets])
+            tasks, errors = to_care_tasks(raw, owner)
+
+        for task, pet in tasks:
+            owner.add_task(task, pet=pet)
+
+        if tasks:
+            st.success(f"Added {len(tasks)} task(s) from your description.")
+        else:
+            st.info("No tasks found in that description.")
+
+        # Surface anything skipped or a pet we couldn't match, per task.
+        for msg in errors:
+            st.warning(msg)
 
 # Show the tasks currently held on the Owner (pending only). A Scheduler
 # instance drives the display so the same ordering/conflict/filter logic that

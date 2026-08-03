@@ -2,6 +2,8 @@ import datetime
 
 import anthropic
 
+from pawpal_system import CareTask, Owner, Pet, Priority, Recurrence
+
 # --- Mirror the enum-backed vocabularies from app.py exactly. ---
 # These MUST stay in sync with PRIORITY_MAP (app.py:27), CATEGORIES (app.py:28),
 # and RECURRENCE_MAP (app.py:32). The enum constraints below are what stop Claude
@@ -9,6 +11,21 @@ import anthropic
 PRIORITIES = ["low", "medium", "high"]
 CATEGORIES = ["exercise", "feeding", "grooming", "training", "other"]
 RECURRENCES = ["One-off", "Daily", "Weekly"]
+
+# The same translation tables app.py uses at app.py:27 and app.py:32, rebuilt
+# here from the enums so this module stays self-contained (app.py imports us,
+# not the other way around). Keys match the enum values in PRIORITIES /
+# RECURRENCES above, so a value that passed the tool's schema always maps.
+PRIORITY_MAP = {
+    "low": Priority.LOW,
+    "medium": Priority.MEDIUM,
+    "high": Priority.HIGH,
+}
+RECURRENCE_MAP = {
+    "One-off": Recurrence.NONE,
+    "Daily": Recurrence.DAILY,
+    "Weekly": Recurrence.WEEKLY,
+}
 
 # One Anthropic tool. Its input is a single property, `tasks`, which is an array
 # of task objects. Forcing this tool (tool_choice) is what gives us the
@@ -164,3 +181,92 @@ def parse_tasks(text: str, pet_names: list[str]) -> list[dict]:
             return block.input.get("tasks", [])
 
     return []
+
+
+def to_care_tasks(
+    raw: list[dict], owner: Owner
+) -> tuple[list[tuple[CareTask, Pet | None]], list[str]]:
+    """Turn the raw dicts from :func:`parse_tasks` into ``CareTask`` objects.
+
+    This performs the same mapping app.py does inline when the user clicks
+    "Add task" (app.py:137-148) — priority/recurrence through the enum maps,
+    ``category`` as-is, ``preferred_time`` parsed from ``"HH:MM"``, and
+    ``due_date`` set to today for recurring tasks — but sourced from Claude's
+    extraction instead of the form widgets.
+
+    Each raw dict is validated independently inside its own try/except so one
+    malformed field (a bad time string, an unexpected enum value) turns into a
+    skipped task plus a message, rather than crashing the whole intake. The
+    caller is expected to attach each returned task via
+    ``owner.add_task(task, pet=pet)``.
+
+    Args:
+        raw: The list of task dicts returned by :func:`parse_tasks`.
+        owner: The current owner, whose ``pets`` we resolve ``pet_name``
+            against (case-insensitively).
+
+    Returns:
+        A ``(tasks, errors)`` tuple. ``tasks`` is a list of
+        ``(CareTask, pet)`` pairs — ``pet`` is ``None`` when the task named a
+        pet we couldn't match (the task is still usable, just unattached).
+        ``errors`` is a list of human-readable strings describing any tasks
+        that were skipped or pets that couldn't be matched, suitable for
+        showing to the user.
+    """
+    # Case-insensitive lookup from pet name -> Pet, built once up front.
+    pets_by_name = {p.name.casefold(): p for p in owner.pets}
+
+    tasks: list[tuple[CareTask, Pet | None]] = []
+    errors: list[str] = []
+
+    for index, item in enumerate(raw):
+        # A friendly label for error messages, falling back to the position.
+        label = item.get("title") or f"task #{index + 1}"
+        try:
+            # priority/recurrence via the enum maps; category passes through.
+            priority = PRIORITY_MAP[item["priority"]]
+            recurrence = RECURRENCE_MAP.get(
+                item.get("recurrence", "One-off"), Recurrence.NONE
+            )
+
+            # preferred_time: parse "HH:MM" into a time only when present.
+            preferred_raw = item.get("preferred_time")
+            preferred_time = (
+                datetime.datetime.strptime(preferred_raw, "%H:%M").time()
+                if preferred_raw
+                else None
+            )
+
+            task = CareTask(
+                title=item["title"],
+                duration_minutes=int(item["duration_minutes"]),
+                priority=priority,
+                category=item["category"],
+                preferred_time=preferred_time,
+                recurrence=recurrence,
+                # A recurring task needs a due date so its next occurrence can
+                # be dated one step ahead; one-off tasks stay undated.
+                due_date=(
+                    datetime.date.today()
+                    if recurrence is not Recurrence.NONE
+                    else None
+                ),
+            )
+        except (KeyError, ValueError, TypeError) as exc:
+            # One bad field shouldn't sink the batch — skip and report it.
+            errors.append(f"Skipped “{label}”: {exc}")
+            continue
+
+        # Resolve the pet by name; leave it unattached (and flag it) on a miss
+        # so the user can pick the right pet rather than silently losing the tie.
+        pet_name = item.get("pet_name")
+        pet = pets_by_name.get(pet_name.casefold()) if pet_name else None
+        if pet_name and pet is None:
+            errors.append(
+                f"Couldn't match pet “{pet_name}” for “{label}” — "
+                "added without a pet."
+            )
+
+        tasks.append((task, pet))
+
+    return tasks, errors
