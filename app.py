@@ -1,9 +1,17 @@
+import os
 from datetime import date, time
 
 import streamlit as st
 
 from pawpal_system import CareTask, Owner, Pet, Priority, Recurrence, Scheduler
 from nlp_intake import parse_tasks, to_care_tasks
+
+# Newer Streamlit no longer auto-exports secrets.toml entries as env vars, and
+# the google-genai client reads its key from the environment. Bridge the key
+# across once at startup so parse_tasks (genai.Client) can authenticate.
+for _key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+    if _key in st.secrets and not os.environ.get(_key):
+        os.environ[_key] = st.secrets[_key]
 
 st.set_page_config(page_title="PawPal+", page_icon="🐾", layout="centered")
 
@@ -115,7 +123,7 @@ if st.button("Parse tasks", disabled=not owner.pets):
             with st.spinner("Reading your request…"):
                 raw = parse_tasks(nlp_text, [p.name for p in owner.pets])
         except Exception as exc:
-            # Network hiccup, missing/invalid ANTHROPIC_API_KEY, rate limit, etc.
+            # Network hiccup, missing/invalid GEMINI_API_KEY, rate limit, etc.
             # Surface it instead of letting the app crash on a red traceback.
             st.error(f"Couldn't reach the task extractor: {exc}")
         else:

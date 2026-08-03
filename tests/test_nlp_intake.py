@@ -1,8 +1,8 @@
 """Unit tests for the natural-language intake (nlp_intake.py).
 
 ``to_care_tasks`` is pure logic and tested directly. ``parse_tasks`` reaches
-the Anthropic API, so the client is mocked — the tests assert on how we build
-the request and unpack the tool_use response, not on Claude's behavior.
+the Gemini API, so the client is mocked — the tests assert on how we build the
+request and unpack the function-call response, not on the model's behavior.
 """
 
 from datetime import date, time
@@ -47,10 +47,10 @@ def raw_task(
     return item
 
 
-def tool_use_response(tasks):
-    """Fake an Anthropic response carrying a single tool_use block."""
-    block = SimpleNamespace(type="tool_use", input={"tasks": tasks})
-    return SimpleNamespace(content=[block])
+def function_call_response(tasks, name="record_care_tasks"):
+    """Fake a Gemini response carrying a single record_care_tasks function call."""
+    call = SimpleNamespace(name=name, args={"tasks": tasks})
+    return SimpleNamespace(function_calls=[call])
 
 
 # --------------------------------------------------------------------------- #
@@ -213,53 +213,55 @@ def test_to_care_tasks_empty_list_returns_empty():
 
 
 # --------------------------------------------------------------------------- #
-# parse_tasks: mocked Anthropic client
+# parse_tasks: mocked Gemini client
 # --------------------------------------------------------------------------- #
-def test_parse_tasks_returns_tasks_array_from_tool_use():
+def test_parse_tasks_returns_tasks_array_from_function_call():
     fake_client = MagicMock()
-    fake_client.messages.create.return_value = tool_use_response(
+    fake_client.models.generate_content.return_value = function_call_response(
         [raw_task(title="Walk Rex")]
     )
 
-    with patch.object(nlp_intake.anthropic, "Anthropic", return_value=fake_client):
+    with patch.object(nlp_intake.genai, "Client", return_value=fake_client):
         result = parse_tasks("Walk Rex in the morning", ["Rex"])
 
     assert result == [raw_task(title="Walk Rex")]
 
 
-def test_parse_tasks_forces_the_intake_tool():
+def test_parse_tasks_forces_the_intake_function():
     fake_client = MagicMock()
-    fake_client.messages.create.return_value = tool_use_response([])
+    fake_client.models.generate_content.return_value = function_call_response([])
 
-    with patch.object(nlp_intake.anthropic, "Anthropic", return_value=fake_client):
+    with patch.object(nlp_intake.genai, "Client", return_value=fake_client):
         parse_tasks("anything", ["Rex"])
 
-    kwargs = fake_client.messages.create.call_args.kwargs
-    # tool_choice forces our one tool so we always get structured JSON back.
-    assert kwargs["tool_choice"] == {
-        "type": "tool",
-        "name": nlp_intake.INTAKE_TOOL["name"],
-    }
-    assert kwargs["tools"] == [nlp_intake.INTAKE_TOOL]
+    kwargs = fake_client.models.generate_content.call_args.kwargs
+    config = kwargs["config"]
+    fcc = config.tool_config.function_calling_config
+    # Mode ANY restricted to our one function forces structured JSON back.
+    assert fcc.mode == "ANY"
+    assert list(fcc.allowed_function_names) == [nlp_intake.INTAKE_TOOL["name"]]
+
+    declared = config.tools[0].function_declarations[0]
+    assert declared.name == nlp_intake.INTAKE_TOOL["name"]
 
 
 def test_parse_tasks_prompt_includes_pet_names():
     fake_client = MagicMock()
-    fake_client.messages.create.return_value = tool_use_response([])
+    fake_client.models.generate_content.return_value = function_call_response([])
 
-    with patch.object(nlp_intake.anthropic, "Anthropic", return_value=fake_client):
+    with patch.object(nlp_intake.genai, "Client", return_value=fake_client):
         parse_tasks("Walk them", ["Rex", "Milo"])
 
-    prompt = fake_client.messages.create.call_args.kwargs["messages"][0]["content"]
+    prompt = fake_client.models.generate_content.call_args.kwargs["contents"]
     assert "Rex" in prompt and "Milo" in prompt
 
 
-def test_parse_tasks_returns_empty_when_no_tool_use_block():
+def test_parse_tasks_returns_empty_when_no_function_call():
     fake_client = MagicMock()
-    # Only a text block, no tool_use — parse_tasks should fall through to [].
-    fake_client.messages.create.return_value = SimpleNamespace(
-        content=[SimpleNamespace(type="text", text="no tasks here")]
+    # No function call on the response — parse_tasks should fall through to [].
+    fake_client.models.generate_content.return_value = SimpleNamespace(
+        function_calls=[]
     )
 
-    with patch.object(nlp_intake.anthropic, "Anthropic", return_value=fake_client):
+    with patch.object(nlp_intake.genai, "Client", return_value=fake_client):
         assert parse_tasks("nothing to do", ["Rex"]) == []

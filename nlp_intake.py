@@ -1,6 +1,8 @@
 import datetime
+import os
 
-import anthropic
+from google import genai
+from google.genai import types
 
 from pawpal_system import CareTask, Owner, Pet, Priority, Recurrence
 
@@ -22,9 +24,7 @@ RECURRENCE_MAP = {
     "Weekly": Recurrence.WEEKLY,
 }
 
-# One Anthropic tool. Its input is a single property, `tasks`, which is an array
-# of task objects. Forcing this tool (tool_choice) is what gives us the
-# "structured prompting -> structured output" contract.
+
 INTAKE_TOOL = {
     "name": "record_care_tasks",
     "description": (
@@ -118,29 +118,44 @@ INTAKE_TOOL = {
     },
 }
 
-MODEL = "claude-haiku-4-5"
+# `gemini-flash-latest` is an alias that always tracks Google's current Flash
+# model, so it won't break the way a pinned version (e.g. gemini-2.5-flash) does
+# once that version is retired for new API users.
+MODEL = "gemini-flash-latest"
+
+
+def _to_gemini_schema(node):
+    
+    if not isinstance(node, dict):
+        return node
+
+    out = {}
+    for key, value in node.items():
+        if key == "additionalProperties":
+            continue
+        if key == "type" and isinstance(value, list):
+            non_null = [t for t in value if t != "null"]
+            out["type"] = non_null[0] if non_null else "string"
+            if "null" in value:
+                out["nullable"] = True
+        elif key == "properties":
+            out["properties"] = {k: _to_gemini_schema(v) for k, v in value.items()}
+        elif key == "items":
+            out["items"] = _to_gemini_schema(value)
+        else:
+            out[key] = value
+    return out
 
 
 def parse_tasks(text: str, pet_names: list[str]) -> list[dict]:
-    """Turn a free-text care request into structured task dicts.
-
-    Forces Claude to call ``record_care_tasks`` (via ``tool_choice``) so the
-    result is always structured JSON from the tool input — never prose we'd have
-    to regex our way through. Today's date and the registered pet names are
-    passed in so Claude can anchor relative times ("tonight", "tomorrow") and
-    resolve pronouns/possessives ("his coat") to the correct pet.
-
-    Args:
-        text: What the user typed, e.g. "Walk Rex tomorrow morning and brush
-            his coat, it's a bit matted."
-        pet_names: Names of the registered pets, used to attach each task to the
-            right one. Copied verbatim into ``pet_name``.
-
-    Returns:
-        The ``tasks`` array from the tool call — a list of task dicts matching
-        ``INTAKE_TOOL``'s schema. Empty list if no tasks were described.
-    """
-    client = anthropic.Anthropic()
+    
+    
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "No Gemini API key found. Set GEMINI_API_KEY in .streamlit/secrets.toml "
+        )
+    client = genai.Client(api_key=api_key)
 
     today = datetime.date.today().isoformat()
     names = ", ".join(pet_names) if pet_names else "(no pets registered yet)"
@@ -157,20 +172,38 @@ def parse_tasks(text: str, pet_names: list[str]) -> list[dict]:
         f"Message:\n{text}"
     )
 
-    response = client.messages.create(
-        model=MODEL,
-        max_tokens=2048,
-        tools=[INTAKE_TOOL],
-        # Force the tool so we always get structured JSON back, never prose.
-        tool_choice={"type": "tool", "name": INTAKE_TOOL["name"]},
-        messages=[{"role": "user", "content": prompt}],
+    tool = types.Tool(
+        function_declarations=[
+            types.FunctionDeclaration(
+                name=INTAKE_TOOL["name"],
+                description=INTAKE_TOOL["description"],
+                parameters=_to_gemini_schema(INTAKE_TOOL["input_schema"]),
+            )
+        ]
+    )
+    config = types.GenerateContentConfig(
+        tools=[tool],
+        # Mode ANY forces a function call so we always get structured JSON back,
+        # never prose; restricting to our one function keeps the output on-schema.
+        tool_config=types.ToolConfig(
+            function_calling_config=types.FunctionCallingConfig(
+                mode="ANY",
+                allowed_function_names=[INTAKE_TOOL["name"]],
+            )
+        ),
     )
 
-    # With a forced tool_choice the response contains exactly one tool_use block;
-    # its input is already validated JSON, so no parsing needed.
-    for block in response.content:
-        if block.type == "tool_use":
-            return block.input.get("tasks", [])
+    response = client.models.generate_content(
+        model=MODEL,
+        contents=prompt,
+        config=config,
+    )
+
+    # With a forced function call the response carries our function call; its
+    # args are already structured JSON, so no parsing needed.
+    for call in response.function_calls or []:
+        if call.name == INTAKE_TOOL["name"]:
+            return list((call.args or {}).get("tasks", []))
 
     return []
 
