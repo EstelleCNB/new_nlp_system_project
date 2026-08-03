@@ -92,6 +92,91 @@ else:
 
 st.divider()
 
+# --- Natural-language intake ---------------------------------------------
+# Instead of the form below, describe the day's care in plain English and let
+# Claude extract the tasks (nlp_intake.parse_tasks). to_care_tasks maps the raw
+# dicts to CareTask objects and resolves each pet by name. We stash the result
+# in session_state as a *preview* rather than adding it straight to the owner —
+# the LLM can misread, so the user eyeballs a table and clicks "Confirm & add"
+# before anything reaches owner.add_task.
+st.subheader("Describe your tasks in plain English")
+
+nlp_text = st.text_area(
+    "Describe your tasks in plain English",
+    placeholder="e.g. Walk Rex tomorrow morning and brush his coat, it's a bit matted.",
+    disabled=not owner.pets,
+)
+
+if st.button("Parse tasks", disabled=not owner.pets):
+    if not nlp_text.strip():
+        st.warning("Type a description first.")
+    else:
+        try:
+            with st.spinner("Reading your request…"):
+                raw = parse_tasks(nlp_text, [p.name for p in owner.pets])
+        except Exception as exc:
+            # Network hiccup, missing/invalid ANTHROPIC_API_KEY, rate limit, etc.
+            # Surface it instead of letting the app crash on a red traceback.
+            st.error(f"Couldn't reach the task extractor: {exc}")
+        else:
+            # to_care_tasks validates each dict on its own, so it won't raise.
+            tasks, errors = to_care_tasks(raw, owner)
+            st.session_state.nlp_preview = tasks
+            st.session_state.nlp_errors = errors
+
+# Preview whatever the last parse produced. `nlp_preview` is None until a parse
+# has run, an empty list when nothing was found, or the (CareTask, pet) pairs.
+preview = st.session_state.get("nlp_preview")
+if preview is not None:
+    for msg in st.session_state.get("nlp_errors", []):
+        st.warning(msg)
+
+    if preview:
+        st.markdown("#### Preview — review before adding")
+        st.caption("Claude can misread. Check these, then confirm to add them.")
+        st.table(
+            [
+                {
+                    "Task": task.title,
+                    "Pet": pet.name if pet else "—",
+                    "Duration": f"{task.duration_minutes} min",
+                    "Priority": PRIORITY_BADGE[task.priority],
+                    "Category": task.category.title(),
+                    "Time": (
+                        f"🕒 {task.preferred_time:%H:%M}"
+                        if task.preferred_time
+                        else "flexible"
+                    ),
+                    "Repeats": (
+                        f"🔁 {task.recurrence.name.title()}"
+                        if task.recurring
+                        else "once"
+                    ),
+                }
+                for task, pet in preview
+            ]
+        )
+
+        col_confirm, col_discard = st.columns(2)
+        with col_confirm:
+            if st.button("Confirm & add", type="primary"):
+                # Same path as the form's "Add task" button below.
+                for task, pet in preview:
+                    owner.add_task(task, pet=pet)
+                st.success(f"Added {len(preview)} task(s) from your description.")
+                st.session_state.nlp_preview = None
+                st.session_state.nlp_errors = []
+                st.rerun()
+        with col_discard:
+            if st.button("Discard"):
+                st.session_state.nlp_preview = None
+                st.session_state.nlp_errors = []
+                st.rerun()
+    else:
+        st.info("No tasks found in that description.")
+
+st.divider()
+
 st.subheader("Add a Task")
 
 col1, col2, col3 = st.columns(3)
@@ -149,39 +234,6 @@ if st.button("Add task", disabled=not owner.pets):
     )
     owner.add_task(task, pet=pet_choice)
     st.success(f"Added “{task_title}” for {pet_choice.name}.")
-
-# --- Natural-language intake ---------------------------------------------
-# Instead of the form above, describe the day's care in plain English and let
-# Claude extract the tasks (nlp_intake.parse_tasks). to_care_tasks then maps the
-# raw dicts to CareTask objects, resolves each pet by name, and reports anything
-# it couldn't handle so one bad field never crashes the intake.
-st.subheader("…or describe it in plain English")
-
-free_text = st.text_area(
-    "Describe the care tasks",
-    placeholder="e.g. Walk Rex tomorrow morning and brush his coat, it's a bit matted.",
-    disabled=not owner.pets,
-)
-
-if st.button("Extract tasks", disabled=not owner.pets):
-    if not free_text.strip():
-        st.warning("Type a description first.")
-    else:
-        with st.spinner("Reading your request…"):
-            raw = parse_tasks(free_text, [p.name for p in owner.pets])
-            tasks, errors = to_care_tasks(raw, owner)
-
-        for task, pet in tasks:
-            owner.add_task(task, pet=pet)
-
-        if tasks:
-            st.success(f"Added {len(tasks)} task(s) from your description.")
-        else:
-            st.info("No tasks found in that description.")
-
-        # Surface anything skipped or a pet we couldn't match, per task.
-        for msg in errors:
-            st.warning(msg)
 
 # Show the tasks currently held on the Owner (pending only). A Scheduler
 # instance drives the display so the same ordering/conflict/filter logic that

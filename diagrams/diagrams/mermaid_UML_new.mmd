@@ -1,0 +1,112 @@
+classDiagram
+    %% PawPal+ (extended) — pet care planning assistant with natural-language
+    %% task intake. Green = the new AI extension (nlp_intake.py); everything
+    %% else is the existing deterministic system, shown with its real fields.
+
+    class Priority {
+        <<enumeration>>
+        LOW
+        MEDIUM
+        HIGH
+    }
+
+    class Recurrence {
+        <<enumeration>>
+        NONE
+        DAILY
+        WEEKLY
+        +step() timedelta
+    }
+
+    class Owner {
+        +str name
+        +int available_minutes
+        +list~str~ preferences
+        +list~Pet~ pets
+        +list~CareTask~ tasks
+        +add_pet(pet) None
+        +add_task(task, pet) None
+        +remove_task(task) None
+        +all_tasks(include_completed) list~CareTask~
+        +tasks_for(pet) list~CareTask~
+    }
+
+    class Pet {
+        +str name
+        +str species
+        +str breed
+        +int age
+    }
+
+    class CareTask {
+        +str title
+        +int duration_minutes
+        +Priority priority
+        +str category
+        +Recurrence recurrence
+        +bool completed
+        +Pet pet
+        +time preferred_time
+        +date due_date
+        +recurring() bool
+        +priority_rank() int
+        +mark_done() None
+    }
+
+    class Scheduler {
+        +int available_minutes
+        +list~str~ preferences
+        +sort_tasks(tasks) list~CareTask~
+        +sort_by_time(tasks) list~CareTask~
+        +filter_by(tasks, completed, pet_name) list~CareTask~
+        +filter_tasks(tasks) list~CareTask~
+        +detect_conflicts(tasks) list~str~
+        +complete_task(task) CareTask
+        +build_plan(tasks, start_time, plan_date) DailyPlan
+    }
+
+    class ScheduledItem {
+        +CareTask task
+        +time start_time
+        +time end_time
+        +str reason
+    }
+
+    class DailyPlan {
+        +date plan_date
+        +list~ScheduledItem~ items
+        +list~CareTask~ skipped
+        +int unused_minutes
+        +total_minutes() int
+        +explain() str
+    }
+
+    %% ---- NEW: natural-language intake (structured prompting) ----
+    class TaskIntake {
+        <<module: nlp_intake.py>>
+        +INTAKE_TOOL : record_care_tasks
+        +parse_tasks(text, pet_names) list~dict~
+        +to_care_tasks(raw, owner) tuple~list, list~
+    }
+
+    class AnthropicAPI {
+        <<external LLM>>
+        model = claude-haiku-4-5
+        forced tool_choice
+        enum-constrained JSON schema
+    }
+
+    Owner "1" --> "0..*" Pet : owns
+    Owner "1" --> "0..*" CareTask : manages
+    CareTask --> Priority : has
+    CareTask --> Recurrence : repeats
+    CareTask "0..*" --> "0..1" Pet : for
+    Scheduler ..> CareTask : reads
+    Scheduler ..> DailyPlan : produces
+    DailyPlan "1" --> "0..*" ScheduledItem : contains
+    ScheduledItem --> CareTask : wraps
+
+    %% ---- NEW relationships ----
+    TaskIntake ..> AnthropicAPI : calls (structured output)
+    TaskIntake ..> CareTask : builds & validates
+    TaskIntake ..> Owner : reads pets, feeds add_task()

@@ -4,17 +4,12 @@ import anthropic
 
 from pawpal_system import CareTask, Owner, Pet, Priority, Recurrence
 
-# --- Mirror the enum-backed vocabularies from app.py exactly. ---
-# These MUST stay in sync with PRIORITY_MAP (app.py:27), CATEGORIES (app.py:28),
-# and RECURRENCE_MAP (app.py:32). The enum constraints below are what stop Claude
-# from returning a value the mapping dicts can't translate.
+#
 PRIORITIES = ["low", "medium", "high"]
 CATEGORIES = ["exercise", "feeding", "grooming", "training", "other"]
 RECURRENCES = ["One-off", "Daily", "Weekly"]
 
-# The same translation tables app.py uses at app.py:27 and app.py:32, rebuilt
-# here from the enums so this module stays self-contained (app.py imports us,
-# not the other way around). Keys match the enum values in PRIORITIES /
+#Keys match the enum values in PRIORITIES /
 # RECURRENCES above, so a value that passed the tool's schema always maps.
 PRIORITY_MAP = {
     "low": Priority.LOW,
@@ -123,9 +118,6 @@ INTAKE_TOOL = {
     },
 }
 
-# Haiku 4.5 is plenty for enum-constrained extraction and the one bit of
-# reasoning we need (resolving "his coat" -> the right registered pet). Swap to
-# "claude-sonnet-5" if you want more headroom on messy, multi-pet input.
 MODEL = "claude-haiku-4-5"
 
 
